@@ -1,0 +1,714 @@
+diff --git a/Makefile b/Makefile
+index a7741af..e4aa2db 100644
+--- a/Makefile
++++ b/Makefile
+@@ -44,7 +44,8 @@ APP_TITLE := nx-unity
+ APP_AUTHOR := nx-unity
+ APP_VERSION := 0.6
+ # name and icon of a particular game (not published)
+--include $(dir $(abspath $(firstword $(MAKEFILE_LIST))))app.mk
++# (APP=name reads app-name.mk instead, for several games in one folder)
++-include $(dir $(abspath $(firstword $(MAKEFILE_LIST))))app$(if $(APP),-$(APP)).mk
+ DATA		:=	data
+ INCLUDES	:=	include
+ #ROMFS	:=	romfs
+@@ -64,7 +65,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ 
+-LIBS	:= -lz -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm -lstdc++
++LIBS	:= $(if $(VIDEO),-lavformat -lavcodec -lswresample -lswscale -lavutil -ldav1d -lbz2) -lz -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm -lstdc++
+ 
+ #---------------------------------------------------------------------------------
+ # list of directories containing libraries, this must be the top level containing
+diff --git a/build.sh b/build.sh
+index 00afe13..716c192 100755
+--- a/build.sh
++++ b/build.sh
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+ # build.sh IMPORTS.txt   (Git Bash) regenerate the import table and build with devkitPro's own shell
+ cd "$(dirname "$0")" || exit 1
+-python gen_imports.py "$1" source/bionic.c,source/android.c source/imports_stubs.s source/imports_table.c || exit 1
++python gen_imports.py "$1" source/bionic.c,source/android.c,source/net.c source/imports_stubs.s source/imports_table.c || exit 1
+ export NXU_DIR="$(cygpath -m "$PWD")"
+-C:/devkitPro/msys2/usr/bin/bash.exe -lc "cd \"\$(cygpath -u '$NXU_DIR')\" && make -j6" >build.log 2>&1 </dev/null; r=$?
++C:/devkitPro/msys2/usr/bin/bash.exe -lc "cd \"\$(cygpath -u '$NXU_DIR')\" && make -j6 APP='$APP'" >build.log 2>&1 </dev/null; r=$?
+ grep -E "error|warning|undefined|\*\*\*|No such" build.log | head -${LINES_MAX:-40}; echo "make rc $r"; exit $r
+diff --git a/gen_imports.py b/gen_imports.py
+index 9d14fe0..603123c 100644
+--- a/gen_imports.py
++++ b/gen_imports.py
+@@ -11,6 +11,8 @@ strxfrm_l swprintf time tolower_l toupper_l towlower towlower_l towupper_l unset
+ wcsnrtombs wcstod wcstof wcstol wcstold wcstoll wcstoul wcstoull wcsxfrm_l wctob wmemchr wmemcmp wmemcpy wmemmove wmemset strftime strftime_l
+ isdigit_l islower_l isupper_l iswalpha_l iswblank_l iswcntrl_l iswdigit_l iswlower_l iswprint_l iswpunct_l iswspace_l iswupper_l iswxdigit_l isxdigit_l
+ fnmatch inflate inflateEnd inflateInit2_ environ
++isalnum isalpha isdigit islower isupper isxdigit ispunct isprint iscntrl isgraph iswalpha iswblank iswcntrl iswdigit iswlower iswprint iswpunct iswspace iswupper iswxdigit tolower toupper towlower towupper
++nearbyint nearbyintf strcoll strxfrm wcscoll wcsxfrm
+ acos acosf acosh asin asinf asinh atan atan2 atan2f atanf atanh cbrt cbrtf cos cosf cosh coshf exp exp2 exp2f expf expm1 fmod fmodf frexp frexpf hypot hypotf
+ log log10 log10f log1p log2 log2f logb logbf logf modf modff nan nextafter nextafterf pow powf remainder remainderf rint rintf round roundf scalbn scalbnf sin sincos sincosf sinf
+ sinh sinhf sqrt sqrtf tan tanf tanh tanhf ceil ceilf floor floorf trunc truncf lround lroundf lrint lrintf fmaf fma copysign ilogb""".split())
+diff --git a/source/android.c b/source/android.c
+index 449e922..44557f4 100644
+--- a/source/android.c
++++ b/source/android.c
+@@ -45,12 +45,15 @@ u64 thread_ticks(Handle h);
+ static u64 g_work, g_wait, g_seen; static Handle g_gfx;
+ void frame_stats(u64* work, u64* wait) { if (work) { *work = g_work; *wait = g_wait; } g_work = g_wait = 0; }
+ BX(EGLBoolean, eglSwapBuffers)(EGLDisplay d, EGLSurface s) {
++#ifdef MOUSE
++    void mouse_draw(void); mouse_draw();
++#endif
+     if (g_capture < 0) { FILE* f = fopen(ROOT "/capture.txt", "r"); g_capture = f != NULL; if (f) fclose(f); }
+     if (++g_swaps % 300 == 150 && g_capture) {
+         GLint rb = 0, fb = 0, w = 0, h = 0; bx_eglQuerySurface(d, s, EGL_WIDTH, &w); bx_eglQuerySurface(d, s, EGL_HEIGHT, &h);
+         GLenum before = glGetError(); GLint pk[4]; glGetIntegerv(GL_PACK_ROW_LENGTH, &pk[0]); glGetIntegerv(GL_PACK_SKIP_PIXELS, &pk[1]); glGetIntegerv(GL_PACK_SKIP_ROWS, &pk[2]); glGetIntegerv(GL_SAMPLES, &pk[3]); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rb); glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &fb);
+         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); u8* p = malloc(4 * w * h + 1);
+-        glPixelStorei(GL_PACK_ALIGNMENT, 4); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, p); GLenum e = glGetError();
++        glPixelStorei(GL_PACK_ALIGNMENT, 4); glPixelStorei(GL_PACK_ROW_LENGTH, w); for (int x = 0; x < w; x += 256) glReadPixels(x, 0, w - x < 256 ? w - x : 256, h, GL_RGBA, GL_UNSIGNED_BYTE, p + 4 * x); glPixelStorei(GL_PACK_ROW_LENGTH, pk[0]); GLenum e = glGetError();
+         u64 sum = 0; int lit = 0; for (int i = 0; i < w * h; i++) { int v = p[4 * i] + p[4 * i + 1] + p[4 * i + 2]; sum += v; lit += v > 30; }
+         out("  pack row %d skip %d,%d samples %d", pk[0], pk[1], pk[2], pk[3]); out("picture %u: %dx%d, average %d, %d%% of pixels lit, GL errors 0x%x 0x%x, renderer %s", g_swaps, w, h, (int)(sum / 3 / (w * h > 0 ? w * h : 1)), lit * 100 / (w * h > 0 ? w * h : 1), before, e, glGetString(GL_RENDERER));
+         FILE* f = fopen(ROOT "/frame.bmp", "wb");
+diff --git a/source/audio.c b/source/audio.c
+index 9c00ff6..a5d3dc6 100644
+--- a/source/audio.c
++++ b/source/audio.c
+@@ -31,6 +31,9 @@ static void audio_main(void* x) {
+             }
+             for (int c = 0; c < 2; c++) { int v = last[c] + (((cur[c] - last[c]) * (int)(frac >> 1)) >> 15); d[2 * i + c] = v; if (v < 0) v = -v; if (v > peak) peak = v; }
+         }
++#ifdef VIDEO
++        void video_mix(s16*, int); video_mix(d, FRAMES);
++#endif
+         if (peak > g_audio_peak) g_audio_peak = peak;
+         armDCacheFlush(d, FRAMES * 4); audoutAppendAudioOutBuffer(o);
+     }
+diff --git a/source/bionic.c b/source/bionic.c
+index b4c6efa..ef727eb 100644
+--- a/source/bionic.c
++++ b/source/bionic.c
+@@ -233,7 +233,17 @@ BX(void*, localtime)(const time_t* t) { return bx_localtime_r(t, &self()->tm); }
+ s64 g_lib_heap, g_map_heap;
+ #define CNT(p, sign) __atomic_fetch_add(&g_lib_heap, sign (s64)malloc_usable_size(p), __ATOMIC_RELAXED)
+ BX(void*, malloc)(size_t n) { void* p = malloc(n); if (p) CNT(p, +); return p; }
+-BX(void*, calloc)(size_t a, size_t b) { void* p = calloc(a, b); if (p) CNT(p, +); return p; }
++#ifdef STACKDBG
++static int g_deep;
++static void deep(void) {
++    u64* fp = __builtin_frame_address(0); if (g_deep) return; MemoryInfo m; u32 p; if (R_FAILED(svcQueryMemory(&m, &p, (u64)fp)) || (u64)fp - m.addr > 0x10000) return;
++    g_deep = 1; out("  deep: stack region %lx + %lx", m.addr, m.size); out("  deep: fp %lx: %lx %lx", (u64)fp, fp[0], fp[1]); u64 last = 0; int n = 0;
++    for (u64* q = fp; (u64)q < m.addr + m.size && n < 70; q++) for (int k = 0; k < g_nmod; k++) if (*q >= (u64)g_mod[k].base && *q < (u64)g_mod[k].base + 0x4000000 && *q != last && !(*q & 3)) { last = *q; n++; out("  deep +%lx: %s", (u64)q - (u64)fp, mod_where((void*)*q, (char[96]){0}, 96)); break; }
++}
++#else
++#define deep()
++#endif
++BX(void*, calloc)(size_t a, size_t b) { deep(); void* p = calloc(a, b); if (p) CNT(p, +); return p; }
+ BX(void*, memalign)(size_t a, size_t n) { void* p = memalign(a, n); if (p) CNT(p, +); return p; }
+ BX(void*, realloc)(void* q, size_t n) { if (q) CNT(q, -); void* p = realloc(q, n); if (p) CNT(p, +); else if (q && n) CNT(q, +); return p; }
+ BX(void, free)(void* p) { if (p) { CNT(p, -); free(p); } }
+@@ -253,8 +263,8 @@ BX(void*, mmap)(void* addr, size_t len, int prot, int flags, int fd, long off) {
+         if (vm_commit(addr, len)) { fail(12); return (void*)-1; }
+         vm_zero(addr, len); return addr;
+     }
++    if (flags & 0x10) { memset(addr, 0, len); return addr; }             // MAP_FIXED over a range handed out before (also PROT_NONE: Unity 2021's collector gives pages back this way)
+     if (!prot) { void* r = vm_reserve(len); if (r) return r; out("  mmap: cannot reserve %zu MB", len >> 20); }
+-    if (flags & 0x10) { memset(addr, 0, len); return addr; }             // MAP_FIXED over a range handed out before
+     void* p = memalign(0x1000, len);
+     if (len >= 16 << 20 || !p) { char w[64]; out("  mmap %zu MB prot %d%s, from %s", len >> 20, prot, p ? "" : " FAILED", mod_where(__builtin_return_address(0), w, sizeof w)); }
+     if (!p) { fail(12); return (void*)-1; }
+@@ -626,18 +636,24 @@ BX(int, dladdr)(const void* a, BDlInfo* o) {
+ }
+ static __thread char g_dlerr[160]; static __thread int g_dlbad;
+ static const char g_system_lib[] = "system";                // handle for the libraries this program stands in for
++static const char g_steam_lib[] = "steam";                 // Steam's library: every function answers 0, so a game sees "Steam is not running" and goes on without it
++static long steam_none(void) { return 0; }
+ BX(void*, dlopen)(const char* p, int f) {
+     if (!p) return (void*)g_system_lib;
+     const char* n = bx_basename(p);
+     for (int i = 0; i < g_nmod; i++) if (!strcmp(n, g_mod[i].name)) return &g_mod[i];
++    if (strstr(n, "steam_api")) { static int told; if (!told++) out("  Steam library asked for: answering that Steam is not running"); return (void*)g_steam_lib; }
+     static const char* const S[] = { "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libEGL.so", "libz.so", "libGLESv2.so", "libGLESv3.so" };
+     for (size_t i = 0; i < sizeof S / sizeof *S; i++) if (!strcmp(n, S[i])) return (void*)g_system_lib;
+     out("  dlopen %s: not available", p); snprintf(g_dlerr, sizeof g_dlerr, "library %s not found", p); g_dlbad = 1; return NULL;
+ }
+ BX(void*, dlsym)(void* h, const char* n) {
+-    void* a = NULL;
++    void* a = NULL; if (h == (void*)g_steam_lib) return steam_none;
+     if (h && h != (void*)-1 && h != (void*)g_system_lib) a = mod_sym(h, n);
+     else { int t; for (int i = 0; i < g_nmod && !a; i++) a = mod_sym(&g_mod[i], n); if (!a) { a = import_find(n, &t); if (a && t) a = NULL; } if (!a && !strncmp(n, "gl", 2)) a = gl_lookup(n); }
++#ifdef MOUSE
++    void* mouse_hook(const char*, void*); if (a) a = mouse_hook(n, a);
++#endif
+     if (!a) { out("  dlsym %s: not found", n); snprintf(g_dlerr, sizeof g_dlerr, "symbol %s not found", n); g_dlbad = 1; }
+     return a;
+ }
+diff --git a/source/input.c b/source/input.c
+index 31ee3dd..4dfacc7 100644
+--- a/source/input.c
++++ b/source/input.c
+@@ -42,6 +42,11 @@ static int device_add(Module* il) {
+ u64 input_frame(int frame) {        // returns the pressed buttons
+     static int begun; if (!begun) { begun = 1; padInitializeDefault(&g_pad); script_load(); }
+     padUpdate(&g_pad); u64 b = padGetButtons(&g_pad); HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
++#ifdef MOUSE
++    void mouse_frame(int, u64, float, float); u64 bb = b; float mx = l.x / 32767.f, my = l.y / 32767.f;
++    for (int i = 0; i < g_nsteps; i++) if (frame >= g_step[i].at && frame < g_step[i].at + g_step[i].n) { bb |= g_step[i].b; if (g_step[i].x) mx = g_step[i].x; if (g_step[i].y) my = g_step[i].y; }
++    mouse_frame(frame, bb, mx, my); return b;
++#endif
+     if (frame < 5) return b;
+     if (!g_dev) { Module* il = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "libil2cpp.so")) il = &g_mod[i]; g_dev = device_add(il); }
+     if (g_dev < 0) return b;
+diff --git a/source/jni.c b/source/jni.c
+index 39f4e6b..ffdf60a 100644
+--- a/source/jni.c
++++ b/source/jni.c
+@@ -35,7 +35,7 @@ enum { R_NUM = 1, R_STR, R_FILE, R_FLT, R_NULL, R_SELF, R_ARG0, R_TEXT, R_OBJ };
+ typedef struct { const char *cls, *name; int kind; double num; const char* str; } Fix;       // cls NULL: any class
+ int g_width = 1280, g_height = 720;
+ static Fix g_fix[] = {
+-    {NULL, "getPackageName", R_STR, 0, "com.nunholy.probe"}, {NULL, "getPackageCodePath", R_STR, 0, "/app/base.apk"},
++    {NULL, "getPackageName", R_STR, 0, "com." GAME ".probe"}, {NULL, "getPackageCodePath", R_STR, 0, "/app/base.apk"},
+     {NULL, "getPackageResourcePath", R_STR, 0, "/app/base.apk"},
+     {NULL, "getFilesDir", R_FILE, 0, "/data/files"}, {NULL, "getCacheDir", R_FILE, 0, "/data/cache"}, {NULL, "getExternalCacheDir", R_FILE, 0, "/data/cache"},
+     {NULL, "getExternalFilesDir", R_FILE, 0, "/data/files"}, {NULL, "getObbDir", R_FILE, 0, "/data/obb"}, {NULL, "getExternalStorageDirectory", R_FILE, 0, "/data"},
+@@ -53,6 +53,7 @@ static Fix g_fix[] = {
+     {"android/view/Display$Mode", "getPhysicalWidth", R_NUM, 1280}, {"android/view/Display$Mode", "getPhysicalHeight", R_NUM, 720}, {"android/view/Display$Mode", "getRefreshRate", R_FLT, 60},
+     {"android/view/Surface", "isValid", R_NUM, 1}, {"android/content/res/Configuration", "orientation", R_NUM, 2},
+     {"java/util/Locale", "getLanguage", R_STR, 0, "en"}, {"java/util/Locale", "getCountry", R_STR, 0, "US"}, {"java/util/Locale", "toString", R_STR, 0, "en_US"},
++    {"java/lang/StringBuilder", "toString", R_STR, 0, "-disableOpenSL"},      // the engine builds its command line this way; this selects the FMODAudioDevice output
+     {"java/lang/String", "toString", R_SELF}, {"java/lang/String", "getBytes", R_OBJ}, {"java/lang/Class", "getName", R_OBJ}, {NULL, "getClassLoader", R_OBJ},
+     {NULL, "checkCallingOrSelfPermission", R_NUM, 0}, {NULL, "getStringExtra", R_NULL}, {NULL, "getExtras", R_NULL}, {NULL, "getCutout", R_NULL},
+     {"org/fmod/FMODAudioDevice", NULL, R_OBJ}, {NULL, "findLibrary", R_OBJ}, {"java/util/Scanner", "next", R_OBJ}, {"java/util/Locale", "toLanguageTag", R_STR, 0, "en-US"}, {"java/lang/String", "equals", R_OBJ}, {"java/lang/String", "length", R_OBJ}, {"android/provider/Settings$Secure", "getString", R_STR, 0, "6e756e686f6c7901"},
+diff --git a/source/mouse.c b/source/mouse.c
+new file mode 100644
+index 0000000..7f5d30f
+--- /dev/null
++++ b/source/mouse.c
+@@ -0,0 +1,83 @@
++// Mouse for games that read UnityEngine.Input: a finger on the screen, or a cursor moved with a stick and pressed with A.
++// The engine hands its C# functions to the scripts by name (il2cpp_add_internal_call); the mouse ones are answered here instead.
++// ROOT/touch.txt drives it for tests: lines "frame frames x y" (pixels from the top left).
++#include <stdio.h>
++#include <string.h>
++#include <GLES3/gl3.h>
++#include "nxu.h"
++#ifdef MOUSE
++extern int g_width, g_height;
++static float g_x = 640, g_y = 360; static u8 g_now, g_was; static volatile int g_cursor; static int g_n;    // buttons: 1 left, 2 right
++static struct { int at, n, x, y; } g_script[256];
++static u32 g_keys, g_keys_was;                                                  // Escape, Return, Space, arrows
++static int key_bit(int k) { static const int K[] = { 27, 13, 32, 273, 274, 275, 276 }; for (int i = 0; i < 7; i++) if (K[i] == k) return 1 << i; return 0; }
++static void pos(float* v) { v[0] = g_x; v[1] = g_height - 1 - g_y; v[2] = 0; }
++static u8 held(int b) { return b >= 0 && b < 2 && g_now >> b & 1; }
++static u8 down(int b) { return b >= 0 && b < 2 && (g_now & ~g_was) >> b & 1; }
++static u8 up(int b) { return b >= 0 && b < 2 && (g_was & ~g_now) >> b & 1; }
++static u8 present(void) { return 1; }
++static u8 key(int k) { return (g_keys & key_bit(k)) != 0; }
++static u8 key_down(int k) { return (g_keys & ~g_keys_was & key_bit(k)) != 0; }
++static u8 key_up(int k) { return (g_keys_was & ~g_keys & key_bit(k)) != 0; }
++static u8 any(void) { return g_now || g_keys; }
++static u8 any_down(void) { return (g_now & ~g_was) || (g_keys & ~g_keys_was); }
++static const struct { const char* n; void* f; } R[] = {
++    {"get_mousePosition_Injected", pos}, {"GetMouseButton", held}, {"GetMouseButtonDown", down}, {"GetMouseButtonUp", up},
++    {"get_mousePresent", present}, {"GetKeyInt", key}, {"GetKeyDownInt", key_down}, {"GetKeyUpInt", key_up}, {"get_anyKey", any}, {"get_anyKeyDown", any_down},
++};
++static void (*add_icall)(const char*, void*);
++static void add_icall_hook(const char* n, void* f) {
++    static const char P[] = "UnityEngine.Input::"; static int got;
++    if (!strncmp(n, P, sizeof P - 1)) for (size_t i = 0; i < sizeof R / sizeof *R; i++) if (!strcmp(n + sizeof P - 1, R[i].n)) { f = R[i].f; if (++got == sizeof R / sizeof *R) out("mouse: all %d functions answered here", got); }
++#ifdef VIDEO
++#ifndef NOHOOK
++    void* video_hook(const char*, void*); f = video_hook(n, f);
++#endif
++#endif
++    add_icall(n, f);
++}
++void* mouse_hook(const char* sym, void* f) { if (strcmp(sym, "il2cpp_add_internal_call")) return f; add_icall = f; return add_icall_hook; }
++
++static int g_esc; void mouse_escape(void) { g_esc = 5; }                        // tests
++static float g_cx, g_cy, g_dx, g_dy; static int g_click, g_drag;
++void mouse_click(float x, float y) { g_cx = x; g_cy = y; g_click = 5; }        // tests
++void mouse_drag(float x, float y, float x2, float y2) { g_cx = x; g_cy = y; g_dx = x2; g_dy = y2; g_drag = 40; }
++void mouse_frame(int frame, u64 b, float lx, float ly) {
++    static int begun; static u64 t; u64 now = armGetSystemTick(); float dt = t ? armTicksToNs(now - t) / 1e9f : 0; t = now; if (dt > 0.05f) dt = 0.05f;
++    if (!begun) {
++        begun = 1; hidInitializeTouchScreen(); FILE* f = fopen(ROOT "/touch.txt", "r");
++        while (f && g_n < 256 && fscanf(f, "%d %d %d %d", &g_script[g_n].at, &g_script[g_n].n, &g_script[g_n].x, &g_script[g_n].y) == 4) g_n++;
++        if (f) { fclose(f); out("touch script: %d steps", g_n); }
++    }
++    if (g_esc > 0) g_esc--;
++    g_was = g_now; g_keys_was = g_keys; HidTouchScreenState s = {0}; int touch = hidGetTouchScreenStates(&s, 1) && s.count > 0; float x = 0, y = 0;
++    if (touch) { x = s.touches[0].x * g_width / 1280.f; y = s.touches[0].y * g_height / 720.f; }
++    for (int i = 0; i < g_n; i++) if (frame >= g_script[i].at && frame < g_script[i].at + g_script[i].n) { touch = 1; x = g_script[i].x; y = g_script[i].y; if (frame == g_script[i].at) out("touch script: %d,%d at frame %d", g_script[i].x, g_script[i].y, frame); }
++    if (g_drag > 0) { float k = g_drag > 30 ? 0 : g_drag < 10 ? 1 : (30 - g_drag) / 20.f; g_drag--; touch = 1; x = g_cx + (g_dx - g_cx) * k; y = g_cy + (g_dy - g_cy) * k; }
++    if (g_click > 0) { g_click--; touch = 1; x = g_cx; y = g_cy; }
++    if (touch) { g_x = x; g_y = y; g_cursor = 0; g_now = 1; }
++    else {
++        float m = lx * lx + ly * ly;
++        if (m > 0.03f) { float v = (150 + 1000 * m) * dt; g_x += lx * v; g_y -= ly * v; g_cursor = 1; }
++        g_x = g_x < 0 ? 0 : g_x > g_width - 1 ? g_width - 1 : g_x; g_y = g_y < 0 ? 0 : g_y > g_height - 1 ? g_height - 1 : g_y;
++        g_now = (b & HidNpadButton_A ? 1 : 0) | (b & HidNpadButton_X ? 2 : 0);
++    }
++    g_keys = (b & (HidNpadButton_B | HidNpadButton_Plus) || g_esc > 0 ? 1 : 0) | (b & HidNpadButton_Up ? 8 : 0) | (b & HidNpadButton_Down ? 16 : 0) | (b & HidNpadButton_Right ? 32 : 0) | (b & HidNpadButton_Left ? 64 : 0);
++}
++
++// an arrow, painted over the finished picture by clearing small rectangles; every state used is put back
++void mouse_draw(void) {
++    if (!g_cursor) return;
++    GLint fb, box[4]; GLfloat col[4]; GLboolean mask[4], sc = glIsEnabled(GL_SCISSOR_TEST);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb); glGetIntegerv(GL_SCISSOR_BOX, box); glGetFloatv(GL_COLOR_CLEAR_VALUE, col); glGetBooleanv(GL_COLOR_WRITEMASK, mask);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); glEnable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
++    for (int pass = 0; pass < 2; pass++) {
++        glClearColor(pass, pass, pass, 1);
++        for (int i = 0; i < 12; i++) {              // rows of 2 pixels, black first and a smaller white one inside
++            int w = i < 9 ? 2 * (i + 1) : 2 * (12 - i) + 2, x = (int)g_x, y = g_height - (int)g_y - 2 * (i + 1); if (pass) { if (i < 1 || i > 10 || w <= 4) continue; x += 2; w -= 4; }
++            glScissor(x, y, w, 2); glClear(GL_COLOR_BUFFER_BIT);
++        }
++    }
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb); glScissor(box[0], box[1], box[2], box[3]); if (!sc) glDisable(GL_SCISSOR_TEST); glClearColor(col[0], col[1], col[2], col[3]); glColorMask(mask[0], mask[1], mask[2], mask[3]);
++}
++#endif
+diff --git a/source/net.c b/source/net.c
+new file mode 100644
+index 0000000..2718b94
+--- /dev/null
++++ b/source/net.c
+@@ -0,0 +1,18 @@
++// net.c : the console as a machine without a network. Names do not resolve and sockets cannot be made, so the engine's web requests end with an ordinary error.
++#include "nxu.h"
++#include <errno.h>
++#include <arpa/inet.h>
++#include <sys/socket.h>
++#define BX(type, name) type bx_##name
++enum { B_EAFNOSUPPORT = 97, B_EAI_NONAME = 8, B_AF_INET = 2 };
++int* bx___errno(void);
++static int refuse(void) { *bx___errno() = B_EAFNOSUPPORT; return -1; }
++BX(int, getaddrinfo)(const char* host, const char* service, const void* hints, void** res) { (void)service; (void)hints; static int told; if (told++ < 5) out("  network: %s asked for, answering offline", host ? host : "(this machine)"); if (res) *res = NULL; return B_EAI_NONAME; }
++BX(void, freeaddrinfo)(void* p) { (void)p; }
++BX(const char*, gai_strerror)(int e) { (void)e; return "no network"; }
++BX(int, getnameinfo)(const void* a, unsigned n, char* h, unsigned hl, char* s, unsigned sl, int f) { (void)a; (void)n; (void)h; (void)hl; (void)s; (void)sl; (void)f; return B_EAI_NONAME; }
++BX(void*, gethostbyname)(const char* n) { (void)n; return NULL; }
++BX(int, socket)(int d, int t, int p) { (void)d; (void)t; (void)p; return refuse(); }
++BX(int, socketpair)(int d, int t, int p, int* v) { (void)d; (void)t; (void)p; (void)v; return refuse(); }
++BX(int, pipe)(int* v) { (void)v; return refuse(); }
++BX(int, inet_pton)(int af, const char* s, void* d) { return af == B_AF_INET ? inet_pton(AF_INET, s, d) : 0; }
+diff --git a/source/nxu.h b/source/nxu.h
+index 4abc376..f22d365 100644
+--- a/source/nxu.h
++++ b/source/nxu.h
+@@ -5,7 +5,10 @@
+ #include <stdint.h>
+ #include <switch.h>
+ 
+-#define ROOT "sdmc:/nunholy"
++#ifndef GAME
++#define GAME "nunholy"       // folder on the SD card; app.mk can set it
++#endif
++#define ROOT "sdmc:/" GAME
+ 
+ // --- log (screen + debug output + ROOT/log.txt) ---
+ void out(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+diff --git a/source/quality.c b/source/quality.c
+index 51b61e7..eba7501 100644
+--- a/source/quality.c
++++ b/source/quality.c
+@@ -34,6 +34,26 @@ static int ready(void) {
+     S(assemblies, "domain_get_assemblies"); S(image, "assembly_get_image"); S(from_name, "class_from_name"); S(method, "class_get_method_from_name"); S(invoke, "runtime_invoke"); S(type, "class_get_type"); S(type_object, "type_get_object"); S(klass, "object_get_class"); S(name, "class_get_name"); S(unbox, "object_unbox"); S(parent, "class_get_parent"); S(domain, "domain_get");
+     return I.domain != NULL;
+ }
++#ifdef VIDEO      // the same calls for video.c
++static struct { void* (*make)(void*); void* (*str)(const char*); u32 (*hold)(void*, int); void (*release)(u32); void* (*param)(void*, u32); char* (*tname)(void*); void* (*methods)(void*, void**); const char* (*mname)(void*); u32 (*np)(void*); } J;
++int cs_ready(void) {
++    if (!ready()) return 0; if (J.make) return 1; Module* il = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "libil2cpp.so")) il = &g_mod[i];
++    #define S2(f, n) J.f = mod_sym(il, "il2cpp_" n)
++    S2(str, "string_new"); S2(hold, "gchandle_new"); S2(release, "gchandle_free"); S2(param, "method_get_param"); S2(tname, "type_get_name"); S2(methods, "class_get_methods"); S2(mname, "method_get_name"); S2(np, "method_get_param_count"); S2(make, "object_new");
++    return 1;
++}
++void* cs_class(const char* ns, const char* n) {       // looked up once per name (the names are literals)
++    static struct { const char *ns, *n; void* c; } K[32]; static int k; for (int i = 0; i < k; i++) if (!strcmp(K[i].n, n) && !strcmp(K[i].ns, ns)) return K[i].c;
++    void* c = cls(ns, n); if (c && k < 32) { K[k].ns = ns; K[k].n = n; K[k++].c = c; } return c;
++}
++void* cs_call(void* c, const char* name, int argc, void* self, void** args) { return c ? call(c, name, argc, self, args) : NULL; }
++void* cs_call_sig(void* c, const char* name, const char* sig, void* self, void** args) {     // sig: parameter types, separated by commas
++    void *it = NULL, *m, *ex = NULL; while (c && (m = J.methods(c, &it))) { if (strcmp(J.mname(m), name)) continue; char b[256] = ""; for (u32 i = 0, n = J.np(m); i < n; i++) { char* t = J.tname(J.param(m, i)); strlcat(b, i ? "," : "", sizeof b); strlcat(b, t, sizeof b); } if (strcmp(b, sig)) continue; void* r = I.invoke(m, self, args, &ex); if (ex) out("%s failed", name); return r; }
++    out("no %s(%s)", name, sig); return NULL;
++}
++void* cs_new(void* c) { return J.make(c); } void* cs_str(const char* s) { return J.str(s); } void* cs_type(void* c) { return I.type_object(I.type(c)); } void* cs_unbox(void* o) { return I.unbox(o); }
++u32 cs_hold(void* o) { return J.hold(o, 0); } void cs_release(u32 h) { if (h) J.release(h); }
++#endif
+ static void* asset(void) { void* c = cls("UnityEngine.Rendering.Universal", "UniversalRenderPipeline"); return c ? call(c, "get_asset", 0, NULL, NULL) : NULL; }
+ static void set_f(void* o, const char* n, float v) { void* a[] = { &v }; if (o) call(I.klass(o), n, 1, o, a); }
+ static void set_i(void* o, const char* n, int v) { void* a[] = { &v }; if (o) call(I.klass(o), n, 1, o, a); }
+@@ -44,6 +64,66 @@ static Arr* all_of(const char* ns, const char* n) {       // every loaded object
+     void* c = cls(ns, n), *r = cls("UnityEngine", "Resources"); if (!c || !r) return NULL;
+     void* a[] = { I.type_object(I.type(c)) }; return call(r, "FindObjectsOfTypeAll", 1, NULL, a);
+ }
++// ---- ROOT/objects.txt present: every few seconds the log lists the scene, its texts, and where everything clickable is
++typedef struct { float x, y, z; } V3;
++static void* get(void* o, const char* n) { return o ? call(I.klass(o), n, 0, o, NULL) : NULL; }
++static const char* text(void* str) { static char b[4][72]; static int k; char* d = b[k++ & 3]; int n = str ? *(int*)((u8*)str + 16) : 0, j = 0; u16* c = (u16*)((u8*)str + 20); for (int i = 0; i < n && j < 70; i++) d[j++] = c[i] < 32 ? ' ' : c[i] < 127 ? c[i] : '?'; d[j] = 0; return d; }
++static int spot(void* cam, void* o, V3* v, int ui) {
++    void* t = get(o, "get_transform"), *p = get(t, "get_position"); if (!p) return 0; *v = *(V3*)I.unbox(p);
++    if (ui) { void* q = get(t, "get_rect"); if (q) { float* f = I.unbox(q); V3 c = { f[0] + f[2] / 2, f[1] + f[3] / 2, 0 }; void* a[] = { &c }, *w = call(I.klass(t), "TransformPoint", 1, t, a); if (w) *v = *(V3*)I.unbox(w); } }
++    if (cam) { void* a[] = { v }, *w = call(I.klass(cam), "WorldToScreenPoint", 1, cam, a); if (!w) return 0; *v = *(V3*)I.unbox(w); } return 1;
++}
++#ifdef MOUSE
++// ROOT/steps.txt drives the game by names: "click NAME" (a Button's object name, waits up to 600 frames for it), "escape", "wait FRAMES", "tap X Y", "list", "any A|B|C" (30 times, whichever is there first)
++static int g_list;
++static void steps(int frame) {
++    static struct { char op[8], arg[120]; } st[200]; static int n = -1, i, since, next;
++    if (n < 0) { n = 0; FILE* f = fopen(ROOT "/steps.txt", "r"); char l[160]; while (f && n < 200 && fgets(l, sizeof l, f)) { st[n].arg[0] = 0; if (sscanf(l, "%7s %119[^\r\n]", st[n].op, st[n].arg) >= 1) n++; } if (f) { fclose(f); out("steps: %d", n); } }
++    if (i >= n || frame < next) return; if (!since) since = frame;
++    extern int g_height; void mouse_click(float x, float y); void mouse_escape(void); int done = 1; char* op = st[i].op, *arg = st[i].arg; next = frame + 12;
++    if (!strcmp(op, "wait")) next = frame + atoi(arg); else if (!strcmp(op, "escape")) mouse_escape(); else if (!strcmp(op, "list")) g_list = 1;
++    else if (!strcmp(op, "tap")) { float x = 0, y = 0; sscanf(arg, "%f %f", &x, &y); mouse_click(x, y); }
++#ifdef VIDEO
++    else if (!strcmp(op, "play") && cs_ready()) {               // "play NAME": the scene's active video player, looping, with another file
++        Arr* v = all_of("UnityEngine.Video", "VideoPlayer"); u8 on = 1; for (size_t k = 0; v && k < v->n; k++) { void* o = v->v[k]; if (get_i(o, "get_isActiveAndEnabled", 1) != 1) continue; void* c = I.klass(o); char u[160]; snprintf(u, sizeof u, "https://test/%s", arg); void *a1[] = { cs_str(u) }, *a2[] = { &on }; call(c, "Stop", 0, o, NULL); call(c, "set_url", 1, o, a1); call(c, "set_isLooping", 1, o, a2); call(c, "Prepare", 0, o, NULL); call(c, "Play", 0, o, NULL); break; }
++    }
++#endif
++    else { done = 0; Arr* a = all_of("UnityEngine.UI", "Button"); static int times; int any = !strcmp(op, "any"); char names[120], *save = NULL; strcpy(names, arg);
++      for (char* want = any ? strtok_r(names, "|", &save) : names; want && !done; want = any ? strtok_r(NULL, "|", &save) : NULL) {
++        for (size_t k = 0; a && k < a->n && !done; k++) { void* o = a->v[k]; const char* nm = text(get(o, "get_name")); int star = !strcmp(want, "*"); if ((!star && strcmp(nm, want)) || get_i(get(o, "get_gameObject"), "get_activeInHierarchy", 1) != 1 || get_i(o, "IsInteractable", 1) != 1 || get_i(o, "get_enabled", 1) != 1) continue;
++            void* gr = get(o, "get_targetGraphic"), *cv = gr ? get(gr, "get_canvas") : NULL, *cam = cv && get_i(cv, "get_renderMode", 4) ? get(cv, "get_worldCamera") : NULL; V3 v; if (spot(cam, o, &v, 1)) { mouse_click(v.x, g_height - v.y); done = 1; if (any) out("  any: %s", text(get(o, "get_name"))); } } }
++      if (any) { next = frame + 25; since = frame; done = ++times % 30 == 0; } }
++    if (done || frame - since > 600) { out("step %d at frame %d: %s %s%s", i + 1, frame, op, arg, done ? "" : " NOT FOUND"); i++; since = 0; }
++}
++static void objects(int frame) {
++    steps(frame);
++    static int on = -1; if (on < 0) { FILE* f = fopen(ROOT "/objects.txt", "r"); on = f != NULL; if (f) fclose(f); } if (!on) return;
++    static int play = -1; if (play < 0) { FILE* f = fopen(ROOT "/auto.txt", "r"); play = f != NULL; if (f) fclose(f); }
++    if (play && frame % 16 == 10) {                 // auto.txt: answer dialogues with the first option, press Continue
++        extern int g_height; void mouse_click(float x, float y); const char* const want[] = { "Option View", "Continue Button" };
++        static int turn; turn++; for (int k = turn & 1, done = 0; k < 2 && !done; k++) { Arr* a = all_of(k ? "UnityEngine.UI" : "TMPro", k ? "Button" : "TextMeshProUGUI"); V3 best = {0};
++            for (size_t i = 0; a && i < a->n; i++) { void* o = a->v[i]; if (strncmp(text(get(o, "get_name")), want[k], strlen(want[k])) || get_i(get(o, "get_gameObject"), "get_activeInHierarchy", 1) != 1) continue;
++                void* cv = k ? get(get(o, "get_targetGraphic"), "get_canvas") : get(o, "get_canvas"), *cam = cv && get_i(cv, "get_renderMode", 4) ? get(cv, "get_worldCamera") : NULL; V3 v; if (spot(cam, o, &v, 1) && (!done || v.y > best.y)) { best = v; done = 1; } }
++            if (done) mouse_click(best.x, g_height - best.y); }
++    }
++    if (frame % 150 != 20 && !g_list) return; g_list = 0;
++    extern int g_height; void* sm = cls("UnityEngine.SceneManagement", "SceneManager"), *sc = sm ? call(sm, "GetActiveScene", 0, NULL, NULL) : NULL, *nm = sc ? call(I.klass(sc), "get_name", 0, I.unbox(sc), NULL) : NULL;
++    void* cc = cls("UnityEngine", "Camera"), *mainc = cc ? call(cc, "get_main", 0, NULL, NULL) : NULL; out("objects: frame %d, scene %s, camera %s", frame, text(nm), mainc ? text(get(mainc, "get_name")) : "none");
++    static const struct { const char *ns, *n; int kind; } K[] = { {"UnityEngine.UI", "Button", 1}, {"UnityEngine", "Collider2D", 0}, {"TMPro", "TextMeshProUGUI", 2}, {"UnityEngine.UI", "Text", 2}, {"TMPro", "TextMeshPro", 0}, {"UnityEngine.Video", "VideoPlayer", 3} };
++    for (int k = 0; k < 6; k++) {
++        Arr* a = all_of(K[k].ns, K[k].n); int shown = 0;
++        for (size_t i = 0; a && i < a->n && shown < 40; i++) {
++            void* o = a->v[i], *g = get(o, "get_gameObject"); if (get_i(g, "get_activeInHierarchy", 1) != 1) continue; shown++;
++            void* cam = mainc; if (K[k].kind == 1 || K[k].kind == 2) { void* gr = K[k].kind == 1 ? get(o, "get_targetGraphic") : o, *cv = gr ? get(gr, "get_canvas") : NULL; cam = cv && get_i(cv, "get_renderMode", 4) ? get(cv, "get_worldCamera") : NULL; }
++            V3 v = {0}; if (!spot(cam, o, &v, K[k].kind == 1 || K[k].kind == 2)) continue;
++            out("  %s %s at %.0f,%.0f%s%s%s", K[k].n, text(get(o, "get_name")), v.x, g_height - v.y, get_i(o, "get_enabled", 1) ? "" : " (off)", K[k].kind == 2 || k == 4 ? ": " : "", K[k].kind == 2 || k == 4 ? text(get(o, "get_text")) : "");
++            if (K[k].kind == 3) out("    playing %d, prepared %d, frame %lld", get_i(o, "get_isPlaying", 1), get_i(o, "get_isPrepared", 1), (long long)({ void* q = get(o, "get_frame"); q ? *(s64*)I.unbox(q) : -9; }));
++        }
++    }
++}
++#else
++#define objects(f)
++#endif
+ #define URP "UnityEngine.Rendering.Universal"
+ 
+ // ---- settings
+@@ -86,6 +166,10 @@ static const struct { const char* name; Q q; int fast; } SW[] = {
+ void quality_frame(int frame, u64 buttons) {
+     static int at = -1, first, prof; static u64 t0, hold; u64 now = armGetSystemTick();
+     if (frame < 5 || !ready()) return;
++#ifdef VIDEO
++    void video_frame(void); video_frame();
++#endif
++    objects(frame);
+     if (frame == 5) { load(); clocks_log("at start"); clocks_fast(g_fast); clocks_log("chosen"); }
+     int combo = (buttons & HidNpadButton_StickL) && (buttons & HidNpadButton_StickR); if (!combo) hold = 0; else if (!hold) hold = now;
+     if (at < 0 && hold && armTicksToNs(now - hold) > 1000000000ull) { out("== sweep starts"); at = 0; t0 = 0; hold = 0; }
+diff --git a/source/video.c b/source/video.c
+new file mode 100644
+index 0000000..002e8ed
+--- /dev/null
++++ b/source/video.c
+@@ -0,0 +1,247 @@
++// Videos: UnityEngine.Video.VideoPlayer answered here with FFmpeg, because the engine's own player needs Android's media library.
++// The engine hands the player's C# functions to the scripts by name; the ones that play are replaced, the settings (address, loop,
++// target sound source...) stay with the engine and are read back from it. The address "https://.../NAME.mp4" is played from
++// ROOT/videos/NAME.mp4. The picture is a full-screen canvas under every other screen-space canvas, which is where a player set to
++// "camera near plane" draws. One video at a time. app.mk: VIDEO := 1
++#ifdef VIDEO
++#include <malloc.h>
++#include <arm_neon.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/imgutils.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++#include <libswscale/swscale.h>
++#include "nxu.h"
++void* cs_class(const char* ns, const char* n); void* cs_call(void* c, const char* name, int argc, void* self, void** args); void* cs_call_sig(void* c, const char* name, const char* sig, void* self, void** args);
++void* cs_new(void* c); void* cs_str(const char* s); void* cs_type(void* c); void* cs_unbox(void* o); u32 cs_hold(void* o); void cs_release(u32 h); int cs_ready(void);
++
++#define NQ 6                                   // decoded pictures waiting
++#define NA (48000 * 4)                         // sound waiting, in samples (4 s)
++#define AHEAD 0.085                            // sound handed over now is heard this much later
++static struct {
++    void* self; u32 hold; int loop, has_audio, missing; char name[96];
++    AVFormatContext* f; AVCodecContext *vc, *ac; struct SwsContext* sws; SwrContext* swr; int vs, as, w, h; double fps, len;
++    Thread th; int started; volatile int stop, done;                 // decoder thread
++    struct { u8* px; double t; } q[NQ]; volatile u32 qr, qw;          // one writer, one reader
++    s16* a; volatile u64 ar, aw; volatile double a0; double again, asound, at;                  // sound: samples read and written, time of sample 0
++    volatile int playing, paused, prepared; int told, loops; volatile double base; volatile u64 tick;   // clock
++    int n, shown, dropped, late, unit; double dec, worst, conv, copy; u32 gaps; int bad, conved, err, fallback; int ndec; s64 frame;
++} V;
++static volatile float g_vol; static volatile int g_mixing; static int g_vpeak;
++static double clock_now(void) { return V.playing && !V.paused ? V.base + armTicksToNs(armGetSystemTick() - V.tick) / 1e9 : V.base; }
++
++// ---- decoder thread
++static double g_vshift, g_ashift;            // time added after each loop; the sound is read ahead of the picture
++static enum AVPixelFormat pick(AVCodecContext* c, const enum AVPixelFormat* f) {      // the console's video unit if the decoder offers it
++    for (int i = 0; f[i] != AV_PIX_FMT_NONE; i++) if (f[i] == AV_PIX_FMT_NVTEGRA) return f[i];
++    return avcodec_default_get_format(c, f);
++}
++static int g_hw = -1;                          // use the video unit; off for good after its first error
++static int open_dec(int type, AVCodecContext** c) {
++    const AVCodec* d = NULL; int s = av_find_best_stream(V.f, type, -1, -1, &d, 0); if (s < 0 || !d) return -1;
++    *c = avcodec_alloc_context3(d); avcodec_parameters_to_context(*c, V.f->streams[s]->codecpar); (*c)->thread_count = 1;
++    if (g_hw < 0) { FILE* f = fopen(ROOT "/novideohw.txt", "r"); g_hw = !f; if (f) fclose(f); }       // the file turns the video unit off
++    AVBufferRef* dev = NULL; if (type == AVMEDIA_TYPE_VIDEO && g_hw) { int e = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_NVTEGRA, NULL, NULL, 0); if (e >= 0) { (*c)->hw_device_ctx = dev; (*c)->get_format = pick; } else out("video: no video unit (%s), using the processor", av_err2str(e)); }
++    if (avcodec_open2(*c, d, NULL) < 0) { avcodec_free_context(c); return -1; } return s;
++}
++// 4:2:0 to RGBA, bottom row first; step 1: separate U and V planes, 2: one plane with both. 6 bits of fraction
++static void to_rgba(u8* out_, const AVFrame* f, int w, int h, int k709) {
++    const int16x8_t c16 = vdupq_n_s16(128); const int rv = k709 ? 115 : 102, gu = k709 ? 14 : 25, gv = k709 ? 34 : 52, bu = k709 ? 135 : 129, two = f->format == AV_PIX_FMT_NV12;
++    for (int y = 0; y < h; y++) {
++        const u8 *Y = f->data[0] + (long)y * f->linesize[0], *U = f->data[1] + (long)(y / 2) * f->linesize[1], *W = two ? NULL : f->data[2] + (long)(y / 2) * f->linesize[2]; u8* d = out_ + (size_t)(h - 1 - y) * w * 4;
++        for (int x = 0; x < w; x += 16) {      // w is a multiple of 16 here
++            uint8x8_t u8_, v8_; if (two) { uint8x8x2_t t = vld2_u8(U + x); u8_ = t.val[0]; v8_ = t.val[1]; } else { u8_ = vld1_u8(U + x / 2); v8_ = vld1_u8(W + x / 2); }
++            int16x8_t u = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8_)), c16), v = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8_)), c16);
++            int16x8_t R = vmulq_n_s16(v, rv), G = vmlaq_n_s16(vmulq_n_s16(u, -gu), v, -gv), B = vmulq_n_s16(u, bu); uint8x16_t yy = vqsubq_u8(vld1q_u8(Y + x), vdupq_n_u8(16)); uint8x16x4_t o; o.val[3] = vdupq_n_u8(255);
++            int16x8_t a = vreinterpretq_s16_u16(vmull_u8(vget_low_u8(yy), vdup_n_u8(75))), b = vreinterpretq_s16_u16(vmull_u8(vget_high_u8(yy), vdup_n_u8(75)));
++            #define P(c) vcombine_u8(vqrshrun_n_s16(vqaddq_s16(a, vzip1q_s16(c, c)), 6), vqrshrun_n_s16(vqaddq_s16(b, vzip2q_s16(c, c)), 6))
++            o.val[0] = P(R); o.val[1] = P(G); o.val[2] = P(B); vst4q_u8(d + 4 * x, o);
++        }
++    }
++}
++static void free_buffer(void* o, u8* m) { free(m); }
++static void put_video(AVFrame* fr) {
++    double pts = fr->best_effort_timestamp * av_q2d(V.f->streams[V.vs]->time_base) + g_vshift;
++    V.at = pts; if (pts <= V.again) return;
++    if (V.playing && !V.paused && V.shown && pts < clock_now() - 0.05 && V.late < 10) { V.late++; V.dropped++; V.frame++; return; }     // too late to be seen; one in ten is still shown
++    V.late = 0; static AVFrame* sw; if (fr->format == AV_PIX_FMT_NVTEGRA) { if (!sw) sw = av_frame_alloc();
++        if (sw->width != fr->width || sw->height != fr->height) {      // whole pages, rows of a multiple of 256: the console's image unit copies straight into it
++            av_frame_unref(sw); sw->format = AV_PIX_FMT_NV12; sw->width = fr->width; sw->height = fr->height; int row = (fr->width + 255) & ~255, high = (fr->height + 31) & ~31; size_t n = ((size_t)row * high * 3 / 2 + 0xFFF) & ~0xFFFul; u8* m = memalign(0x1000, n);
++            sw->buf[0] = av_buffer_create(m, n, free_buffer, NULL, 0); sw->data[0] = m; sw->data[1] = m + (size_t)row * high; sw->linesize[0] = sw->linesize[1] = row;
++        }
++        u64 t1 = armGetSystemTick(); int e = av_hwframe_transfer_data(sw, fr, 0); V.copy += armTicksToNs(armGetSystemTick() - t1) / 1e6; if (e < 0) { if (!V.bad++) out("video: picture lost, %s", av_err2str(e)); V.fallback = 1; return; }
++        const u8* mid = sw->data[0] + (long)(fr->height / 2) * sw->linesize[0]; int lit = 0; for (int i = 0; i < fr->width; i++) lit |= mid[i];
++        if (!lit) { out("video: the image unit gave an empty picture"); V.fallback = 1; return; }                  // black is 16, never 0
++        sw->colorspace = fr->colorspace; sw->color_range = fr->color_range; fr = sw; V.unit = 1; }
++    while (!V.stop && V.qw - V.qr >= NQ) svcSleepThread(3000000);
++    if (V.stop) return;
++    int fast = !(V.w & 15) && fr->color_range != AVCOL_RANGE_JPEG && (fr->format == AV_PIX_FMT_YUV420P || fr->format == AV_PIX_FMT_NV12);
++    if (!fast && !V.sws) {
++        V.sws = sws_getContext(fr->width, fr->height, fr->format, V.w, V.h, AV_PIX_FMT_RGBA, SWS_POINT, NULL, NULL, NULL);
++        const int* m = sws_getCoefficients(fr->colorspace == AVCOL_SPC_UNSPECIFIED ? (fr->height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601) : fr->colorspace);
++        if (V.sws) sws_setColorspaceDetails(V.sws, m, fr->color_range == AVCOL_RANGE_JPEG, m, 1, 0, 1 << 16, 1 << 16);
++    }
++    if (!fast && !V.sws) { V.stop = 1; return; }
++    int k = V.qw % NQ; u8* d[4] = { V.q[k].px + (size_t)(V.h - 1) * V.w * 4 }; int ls[4] = { -V.w * 4 };     // the engine's textures start at the bottom row
++    u64 t0 = armGetSystemTick(); if (fast) to_rgba(V.q[k].px, fr, V.w, V.h, fr->colorspace == AVCOL_SPC_UNSPECIFIED ? V.h >= 720 : fr->colorspace == AVCOL_SPC_BT709); else sws_scale(V.sws, (const u8* const*)fr->data, fr->linesize, 0, fr->height, d, ls); V.conv += armTicksToNs(armGetSystemTick() - t0) / 1e6; V.conved++;
++    V.q[k].t = pts; __sync_synchronize(); V.qw++;
++}
++static void put_audio(AVFrame* fr) {
++    s16 tmp[2 * 8192]; u8* o[1] = { (u8*)tmp }; int n = swr_convert(V.swr, o, 8192, (const u8**)fr->extended_data, fr->nb_samples), i = 0;
++    double at = fr->best_effort_timestamp * av_q2d(V.f->streams[V.as]->time_base) + g_ashift; if (at <= V.asound) return; V.asound = at;      // after a restart: already there
++    if (!V.aw) V.a0 = fr->best_effort_timestamp * av_q2d(V.f->streams[V.as]->time_base) + g_ashift;
++    while (i < n && !V.stop) { if (V.aw - V.ar >= NA) { svcSleepThread(3000000); continue; } int p = V.aw % NA, m = NA - (int)(V.aw - V.ar); if (m > n - i) m = n - i; if (m > NA - p) m = NA - p; memcpy(V.a + 2 * p, tmp + 2 * i, m * 4); __sync_synchronize(); V.aw += m; i += m; }
++}
++static void ff_log(void* c, int level, const char* fmt, va_list a) { static int n; if (level > AV_LOG_WARNING || n > 40) return; n++; char b[200]; vsnprintf(b, sizeof b, fmt, a); b[strcspn(b, "\n")] = 0; out("  ffmpeg: %s", b); }
++static u64 g_busy;
++static void drain(AVCodecContext* c, AVFrame* fr) {     // everything the decoder has ready
++    u64 t = armGetSystemTick();
++    while (!V.stop && avcodec_receive_frame(c, fr) >= 0) {
++        g_busy += armGetSystemTick() - t;
++        if (c == V.vc) { double ms = armTicksToNs(g_busy) / 1e6; g_busy = 0; V.dec += ms; if (ms > V.worst) V.worst = ms; V.ndec++; put_video(fr); } else put_audio(fr);
++        t = armGetSystemTick();
++    }
++}
++static void feed(AVCodecContext* c, AVPacket* p, AVFrame* fr) {
++    u64 t = armGetSystemTick(); int e = avcodec_send_packet(c, p); if (c == V.vc) g_busy += armGetSystemTick() - t;
++    if (e < 0 && p) { if (V.err++ < 3) out("video: %s packet refused, %s", c == V.vc ? "picture" : "sound", av_err2str(e)); if (c == V.vc && c->hw_device_ctx) V.fallback = 1; }
++    drain(c, fr);
++}
++#define NP 1024                               // compressed pictures waiting while the sound is read ahead; NULL marks the end of the file
++static void decode(void* x) {
++    static AVPacket* q[NP]; u32 qr = 0, qw = 0; AVPacket* p = av_packet_alloc(); AVFrame* fr = av_frame_alloc(); int ended = 0; g_busy = 0;
++    while (!V.stop) {
++        if (V.fallback && g_hw) {                                      // start over with the processor; what is already late is skipped
++            out("video: the video unit failed, using the processor"); g_hw = 0; V.fallback = V.unit = ended = 0; av_frame_unref(fr); for (; qr != qw; qr++) av_packet_free(&q[qr % NP]);
++            avcodec_free_context(&V.vc); if (open_dec(AVMEDIA_TYPE_VIDEO, &V.vc) < 0 || av_seek_frame(V.f, V.vs, 0, AVSEEK_FLAG_BACKWARD) < 0) break; if (V.ac) avcodec_flush_buffers(V.ac);
++            V.again = V.qw ? V.q[(V.qw - 1) % NQ].t : -1; g_ashift = g_vshift; continue;
++        }
++        if (!ended && qw - qr < NP && (qr == qw || (V.a && V.aw - V.ar < 48000))) {       // read on: nothing to show next, or less than 1 s of sound
++            if (av_read_frame(V.f, p) >= 0) { if (p->stream_index == V.vs) { q[qw++ % NP] = av_packet_clone(p); } else if (p->stream_index == V.as) feed(V.ac, p, fr); av_packet_unref(p); continue; }
++            if (V.ac) { feed(V.ac, NULL, fr); avcodec_flush_buffers(V.ac); } q[qw++ % NP] = NULL; g_ashift += V.len;
++            if (!V.loop || av_seek_frame(V.f, V.vs, 0, AVSEEK_FLAG_BACKWARD) < 0) ended = 1; continue;
++        }
++        if (qr == qw || V.qw - V.qr >= NQ) { svcSleepThread(2000000); continue; }
++        double behind = V.playing && !V.paused && V.shown && V.qw == V.qr ? clock_now() - V.at : 0; V.vc->skip_frame = behind > 1.5 ? AVDISCARD_NONKEY : behind > 0.3 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;    // too slow: the sound goes first
++        AVPacket* v = q[qr++ % NP]; feed(V.vc, v, fr); if (v) { av_packet_free(&v); continue; }
++        avcodec_flush_buffers(V.vc); g_vshift += V.len; if (ended && qr == qw) break;
++    }
++    for (; qr != qw; qr++) av_packet_free(&q[qr % NP]);
++    V.done = 1; av_packet_free(&p); av_frame_free(&fr);
++}
++
++// ---- sound: called by the sound thread with a block at 48 kHz
++void video_mix(s16* d, int n) {
++    __atomic_store_n(&g_mixing, 1, __ATOMIC_SEQ_CST);
++    if (V.playing && !V.paused && V.has_audio && V.a && !V.stop) {
++        double want = (clock_now() + AHEAD - V.a0) * 48000; s64 off = (s64)want - (s64)V.ar; u64 have = V.aw - V.ar; int i = 0;
++        if (off > 2400) { u64 s = (u64)off < have ? (u64)off : have; V.ar += s; have -= s; }       // late: skip; early: wait
++        else if (off < -2400) i = n;
++        for (; i < n && have; i++, have--) { s16* s = V.a + 2 * (V.ar % NA); for (int c = 0; c < 2; c++) { int v = s[c] * g_vol, m = d[2 * i + c] + v; d[2 * i + c] = m > 32767 ? 32767 : m < -32768 ? -32768 : m; if (v < 0) v = -v; if (v > g_vpeak) g_vpeak = v; } V.ar++; }
++        if (i < n && off >= -2400 && clock_now() + AHEAD < V.len) V.gaps += n - i;
++    }
++    __atomic_store_n(&g_mixing, 0, __ATOMIC_SEQ_CST);
++}
++
++// ---- the picture
++static void *g_go, *g_tex; static int g_tw, g_th, g_vis;
++static void show(int on) { if (g_go && g_vis != on) { u8 v = on; void* a[] = { &v }; cs_call(cs_class("UnityEngine", "GameObject"), "SetActive", 1, g_go, a); g_vis = on; } }
++static void* add(const char* ns, const char* n) { void* a[] = { cs_type(cs_class(ns, n)) }; return cs_call(cs_class("UnityEngine", "GameObject"), "AddComponent", 1, g_go, a); }
++static int screen(void) {
++    static void* raw; void *T = cs_class("UnityEngine", "Texture2D"), *R = cs_class("UnityEngine.UI", "RawImage"), *C = cs_class("UnityEngine", "Canvas"); if (!T || !R || !C) { out("video: no canvas classes"); return 0; }
++    if (!g_go) {
++        void* G = cs_class("UnityEngine", "GameObject"); g_go = cs_new(G); cs_hold(g_go); void* a[] = { cs_str("nx video") }; cs_call(G, ".ctor", 1, g_go, a);
++        void* k[] = { g_go }; cs_call(cs_class("UnityEngine", "Object"), "DontDestroyOnLoad", 1, NULL, k); g_vis = 1; show(0);
++        void* cv = add("UnityEngine", "Canvas"); int v = 0; void* b[] = { &v }; cs_call(C, "set_renderMode", 1, cv, b); v = -100; cs_call(C, "set_sortingOrder", 1, cv, b);
++        raw = add("UnityEngine.UI", "RawImage"); cs_hold(raw); u8 no = 0; void* c[] = { &no }; cs_call(R, "set_raycastTarget", 1, raw, c);
++    }
++    if (!g_tex || g_tw != V.w || g_th != V.h) {
++        static u32 h; void* old = g_tex; g_tw = V.w; g_th = V.h; void* t = cs_new(T); u32 h2 = cs_hold(t); int fmt = 4; u8 no = 0; void* a[] = { &g_tw, &g_th, &fmt, &no, &no };      // RGBA32, no smaller copies
++        cs_call_sig(T, ".ctor", "System.Int32,System.Int32,UnityEngine.TextureFormat,System.Boolean,System.Boolean", t, a); g_tex = t;
++        void* b[] = { t }; cs_call(R, "set_texture", 1, raw, b); if (old) { void* d[] = { old }; cs_call(cs_class("UnityEngine", "Object"), "Destroy", 1, NULL, d); cs_release(h); } h = h2;
++    }
++    return 1;
++}
++
++// ---- the player's functions
++typedef void* (*Get)(void*); static void *o_url, *o_loop, *o_src;
++static void event(const char* n) { void* a[] = { V.self }; cs_call(cs_class("UnityEngine.Video", "VideoPlayer"), n, 1, NULL, a); }
++static void vclose(void) {
++    if (!V.self) return;
++    V.stop = 1; V.playing = 0; __sync_synchronize(); while (__atomic_load_n(&g_mixing, __ATOMIC_SEQ_CST)) svcSleepThread(100000);
++    if (V.started) { threadWaitForExit(&V.th); threadClose(&V.th); }
++    if (!V.missing) out("video: %s closed, %d pictures shown, %d skipped; decoding %.1f ms each, slowest %.1f; loudest sound %d, %u ms of sound missing", V.name, V.shown, V.dropped, V.ndec ? V.dec / V.ndec : 0, V.worst, g_vpeak, V.gaps / 48);
++    if (V.sws) sws_freeContext(V.sws); swr_free(&V.swr); avcodec_free_context(&V.vc); avcodec_free_context(&V.ac); avformat_close_input(&V.f);
++    for (int i = 0; i < NQ; i++) free(V.q[i].px); free(V.a); cs_release(V.hold); memset(&V, 0, sizeof V); show(0);
++}
++static void v_prepare(void* self) {
++    if (!cs_ready()) return;
++    if (V.self == self && V.prepared) return;
++    av_log_set_callback(ff_log); vclose(); V.self = self; V.hold = cs_hold(self); V.prepared = 1; g_vshift = g_ashift = 0; g_vpeak = 0; g_vol = 0; V.frame = -1; V.again = V.asound = -1;
++    void* s = o_url ? ((Get)o_url)(self) : NULL; char url[256] = ""; if (s) { int n = *(int*)((u8*)s + 16); u16* c = (u16*)((u8*)s + 20); if (n > 255) n = 255; for (int i = 0; i < n; i++) url[i] = c[i]; url[n] = 0; }
++    char* b = strrchr(url, '/'); snprintf(V.name, sizeof V.name, "%s", b ? b + 1 : url); b = strpbrk(V.name, "?#"); if (b) *b = 0;
++    V.loop = o_loop ? ((u8 (*)(void*))o_loop)(self) : 0; char path[192]; snprintf(path, sizeof path, "file:" ROOT "/videos/%s", V.name);
++    int r = V.name[0] ? avformat_open_input(&V.f, path, NULL, NULL) : -1; if (r >= 0) r = avformat_find_stream_info(V.f, NULL);
++    if (r >= 0) { V.vs = open_dec(AVMEDIA_TYPE_VIDEO, &V.vc); V.as = open_dec(AVMEDIA_TYPE_AUDIO, &V.ac); }
++    if (r < 0 || V.vs < 0) { V.missing = 1; out("video: cannot play " ROOT "/videos/%s (%s); it counts as finished", V.name, r < 0 ? av_err2str(r) : "no picture"); return; }
++    V.w = V.vc->width; V.h = V.vc->height; V.fps = av_q2d(V.f->streams[V.vs]->avg_frame_rate); V.len = V.f->duration / 1e6;
++    if (V.as >= 0) { AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO; V.has_audio = swr_alloc_set_opts2(&V.swr, &st, AV_SAMPLE_FMT_S16, 48000, &V.ac->ch_layout, V.ac->sample_fmt, V.ac->sample_rate, 0, NULL) >= 0 && swr_init(V.swr) >= 0; if (V.has_audio) V.a = malloc(NA * 4); else { V.as = -1; avcodec_free_context(&V.ac); } }
++    for (int i = 0; i < NQ; i++) V.q[i].px = memalign(64, (size_t)V.w * V.h * 4);
++    out("video: %s, %dx%d, %.2f fps, %.1f s, %s, loop %d", V.name, V.w, V.h, V.fps, V.len, V.has_audio ? "with sound" : "no sound", V.loop);
++    if (R_FAILED(threadCreate(&V.th, decode, NULL, NULL, 0x80000, 0x3B, 2)) || R_FAILED(threadStart(&V.th))) { out("[FAIL] video thread"); V.missing = 1; } else V.started = 1;
++}
++static int mine(void* s) { return s && s == V.self; }
++static void v_play(void* s) { if (!mine(s)) v_prepare(s); if (!mine(s)) return; if (!V.playing) { V.base = 0; } else if (!V.paused) return; V.tick = armGetSystemTick(); V.paused = 0; __sync_synchronize(); V.playing = 1; }
++static void v_pause(void* s) { if (mine(s) && V.playing && !V.paused) { double t = clock_now(); V.paused = 1; V.base = t; } }
++static void v_stop(void* s) { if (mine(s)) vclose(); }
++static u8 v_prepared(void* s) { return mine(s) && (V.missing || V.qw > 0); }
++static u8 v_playing(void* s) { return mine(s) && V.playing && !V.paused; }
++static u8 v_paused(void* s) { return mine(s) && V.paused; }
++static double v_time(void* s) { if (!mine(s)) return 0; double t = clock_now(); return V.len > 0 ? t - V.loops * V.len : t; }
++static s64 v_frame(void* s) { return mine(s) ? V.frame : -1; }
++static double v_length(void* s) { return mine(s) ? V.len : 0; }
++static float v_rate(void* s) { return mine(s) ? V.fps : 0; }
++static u64 v_count(void* s) { return mine(s) ? (u64)(V.len * V.fps + .5) : 0; }
++static u32 v_width(void* s) { return mine(s) ? V.w : 0; }
++static u32 v_height(void* s) { return mine(s) ? V.h : 0; }
++static void* v_texture(void* s) { return mine(s) ? g_tex : NULL; }
++void* video_hook(const char* name, void* f) {
++    static const char P[] = "UnityEngine.Video.VideoPlayer::"; if (strncmp(name, P, sizeof P - 1)) return f; name += sizeof P - 1; size_t l = strcspn(name, "(");
++    static const struct { const char* n; void* f; void** keep; } R[] = {
++        {"Prepare", v_prepare}, {"Play", v_play}, {"Pause", v_pause}, {"Stop", v_stop}, {"get_isPrepared", v_prepared}, {"get_isPlaying", v_playing}, {"get_isPaused", v_paused}, {"get_time", v_time}, {"get_clockTime", v_time}, {"get_frame", v_frame},
++        {"get_length", v_length}, {"get_frameRate", v_rate}, {"get_frameCount", v_count}, {"get_width", v_width}, {"get_height", v_height}, {"get_texture", v_texture}, {"get_url", NULL, &o_url}, {"get_isLooping", NULL, &o_loop}, {"GetTargetAudioSource", NULL, &o_src},
++    };
++    for (size_t i = 0; i < sizeof R / sizeof *R; i++) if (strlen(R[i].n) == l && !strncmp(R[i].n, name, l)) { if (R[i].keep) *R[i].keep = f; else f = R[i].f; }
++    return f;
++}
++
++// ---- every frame, on the game's thread
++void video_frame(void) {
++    if (!V.self) return;
++    if (!*(void**)((u8*)V.self + 16)) { vclose(); return; }          // the player went away with its scene
++    if (V.n++ % 8 == 0) {
++        void* r = cs_call(cs_class("UnityEngine", "Behaviour"), "get_isActiveAndEnabled", 0, V.self, NULL); if (r && !*(u8*)cs_unbox(r)) { vclose(); return; }
++        void* s = o_src ? ((void* (*)(void*, u16))o_src)(V.self, 0) : NULL; float v = 1;
++        if (s) { void* A = cs_class("UnityEngine", "AudioSource"), *q = cs_call(A, "get_volume", 0, s, NULL); if (q) v = *(float*)cs_unbox(q); q = cs_call(A, "get_mute", 0, s, NULL); if (q && *(u8*)cs_unbox(q)) v = 0; }
++        void* q = cs_call(cs_class("UnityEngine", "AudioListener"), "get_volume", 0, NULL, NULL); if (q) v *= *(float*)cs_unbox(q); g_vol = v < 0 ? 0 : v > 1 ? 1 : v;
++    }
++    if (!V.told && v_prepared(V.self)) { V.told = 1; event("InvokePrepareCompletedCallback_Internal"); if (!V.self) return; }
++    if (!V.playing || V.paused) return;
++    double t = clock_now(); int k = -1;
++    if (!V.missing) {
++        while (V.qr != V.qw && V.q[V.qr % NQ].t <= t + 0.004) { u32 nx = V.qr + 1; if (nx != V.qw && V.q[nx % NQ].t <= t + 0.004) { V.qr = nx; V.dropped++; V.frame++; continue; } k = V.qr % NQ; break; }
++        if (k >= 0 && screen()) {
++            void* T = cs_class("UnityEngine", "Texture2D"); void* p = V.q[k].px; int size = V.w * V.h * 4; void* a[] = { &p, &size }; cs_call(T, "LoadRawTextureData", 2, g_tex, a); u8 no = 0; void* b[] = { &no }; cs_call(T, "Apply", 1, g_tex, b);
++            __sync_synchronize(); V.qr++; V.shown++; V.frame++; show(1);
++            if (V.shown == 1 || V.shown % 90 == 0) { u8* c = (u8*)p + ((size_t)V.h / 2 * V.w + V.w / 2) * 4; out("video: picture %d (%d skipped) at %.2f s, clock %.2f, sound waiting %.2f s, volume %.2f, %s decoding %.1f ms (%d), copy %.1f ms, colours %.1f ms (%d), lost %d, centre %02x%02x%02x", V.shown, V.dropped, V.q[k].t, t, (V.aw - V.ar) / 48000.0, g_vol, V.unit ? "video unit" : "processor", V.dec / V.ndec, V.ndec, V.copy / V.ndec, V.conv / V.conved, V.conved, V.bad, c[0], c[1], c[2]); }
++        }
++    }
++    if (V.loop && !V.missing) { if (V.len > 0 && t >= (V.loops + 1) * V.len) { V.loops++; V.frame = -1; event("InvokeLoopPointReachedCallback_Internal"); } }
++    else if (V.missing ? !V.loop && t > 0.2 : V.done && V.qr == V.qw && t >= V.len) { V.base = t; V.playing = 0; out("video: %s finished", V.name); event("InvokeLoopPointReachedCallback_Internal"); }
++}
++#endif
+diff --git a/source/video_formats.c b/source/video_formats.c
+new file mode 100644
+index 0000000..de74c94
+--- /dev/null
++++ b/source/video_formats.c
+@@ -0,0 +1,36 @@
++// FFmpeg's lists of formats, cut to what the games need: linked before the library's own lists (allcodecs, allformats, parsers,
++// bitstream_filters, protocols), these keep the hundreds of other decoders and their 20 MB of tables out of the program.
++// To play another format add its name here.
++#ifdef VIDEO
++#include <string.h>
++#include <libavcodec/avcodec.h>
++#include <libavcodec/bsf.h>
++#include <libavformat/avformat.h>
++#include <libavutil/mem.h>
++#define DECODERS(X) X(ff_h264_decoder) X(ff_aac_decoder)
++#define PARSERS(X) X(ff_h264_parser) X(ff_aac_parser)
++#define DEMUXERS(X) X(ff_mov_demuxer)
++#define FILTERS(X) X(ff_null_bsf) X(ff_h264_mp4toannexb_bsf) X(ff_extract_extradata_bsf)
++#define PROTOCOLS(X) X(ff_file_protocol)
++// the public structure is the first member of each of these
++#define DECL(n) extern const char n[];
++#define ITEM(n) n,
++DECODERS(DECL) PARSERS(DECL) DEMUXERS(DECL) FILTERS(DECL) PROTOCOLS(DECL)
++#define ITERATE(ret, fn, LIST) const ret* fn(void** i) { static const char* const L[] = { LIST(ITEM) NULL }; size_t k = (size_t)*i; if (!L[k]) return NULL; *i = (void*)(k + 1); return (const ret*)L[k]; }
++ITERATE(AVCodec, av_codec_iterate, DECODERS)
++ITERATE(AVCodecParser, av_parser_iterate, PARSERS)
++ITERATE(AVInputFormat, av_demuxer_iterate, DEMUXERS)
++ITERATE(AVBitStreamFilter, av_bsf_iterate, FILTERS)
++const AVOutputFormat* av_muxer_iterate(void** i) { return NULL; }
++const AVCodec* avcodec_find_decoder(enum AVCodecID id) { void* i = NULL; const AVCodec* c; while ((c = av_codec_iterate(&i))) if (c->id == id) return c; return NULL; }
++const AVCodec* avcodec_find_decoder_by_name(const char* n) { void* i = NULL; const AVCodec* c; while ((c = av_codec_iterate(&i))) if (n && !strcmp(c->name, n)) return c; return NULL; }
++const AVCodec* avcodec_find_encoder(enum AVCodecID id) { return NULL; }
++const AVCodec* avcodec_find_encoder_by_name(const char* n) { return NULL; }
++const AVBitStreamFilter* av_bsf_get_by_name(const char* n) { void* i = NULL; const AVBitStreamFilter* f; while ((f = av_bsf_iterate(&i))) if (n && !strcmp(f->name, n)) return f; return NULL; }
++const AVClass* ff_bsf_child_class_iterate(void** i) { return NULL; }
++void avpriv_register_devices(const AVOutputFormat* const o[], const AVInputFormat* const i[]) {}
++const AVClass* ff_urlcontext_child_class_iterate(void** i) { return NULL; }
++const char* avio_enum_protocols(void** i, int out) { return NULL; }
++const AVClass* avio_protocol_get_class(const char* n) { return NULL; }
++const void** ffurl_get_protocols(const char* allow, const char* deny) { static const char* const L[] = { PROTOCOLS(ITEM) NULL }; const void** r = av_malloc(sizeof L); if (r) memcpy(r, L, sizeof L); return r; }
++#endif

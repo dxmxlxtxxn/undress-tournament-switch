@@ -1,0 +1,171 @@
+diff --git a/convert_shaders.py b/convert_shaders.py
+index cf0cdd9..10051c2 100644
+--- a/convert_shaders.py
++++ b/convert_shaders.py
+@@ -23,9 +23,14 @@ def program(b):
+     return bytes(h + tail)
+ 
+ 
++def subprograms(p):
++    """program records of one stage: Unity 2022.3 (m_PlayerSubPrograms) or 2021.3 (m_SubPrograms only)"""
++    return p["m_SubPrograms"] + [r for l in p.get("m_PlayerSubPrograms", []) for r in l]
++
++
+ def shader(v):
+     k = v["platforms"].index(GLCORE)
+-    segs = segments(v, k); E = entries(segs); assert len(segs) == 1
++    segs = segments(v, k); E = entries(segs)          # written back as one segment
+     body = bytearray(4 + 12 * len(E)); struct.pack_into("<I", body, 0, len(E)); done = {}
+     for i, (s, o, l) in enumerate(E):
+         if (s, o, l) not in done:
+@@ -46,10 +51,9 @@ def shader(v):
+             q["m_Platforms"] = bytes(GLES3 if x == GLCORE else x for x in q["m_Platforms"])
+             for a in q:
+                 if a.startswith("prog"):
+-                    for l in q[a]["m_PlayerSubPrograms"]:
+-                        for r in l:
+-                            if r["m_GpuProgramType"] in GL_TYPES:
+-                                s_, o_, l_ = E[r["m_BlobIndex"]]; r["m_GpuProgramType"] = struct.unpack_from("<i", program(segs[s_][o_:o_ + l_]), 4)[0]; n += 1
++                    for r in subprograms(q[a]):
++                        if r["m_GpuProgramType"] in GL_TYPES:
++                            s_, o_, l_ = E[r["m_BlobIndex"]]; r["m_GpuProgramType"] = struct.unpack_from("<i", program(segs[s_][o_:o_ + l_]), 4)[0]; n += 1
+     return n
+ 
+ 
+@@ -57,15 +61,20 @@ def convert_file(data, dump):
+     """-> (new bytes, summary); summary is empty when there was nothing to change"""
+     S = SerFile(data); T = typetree.load(dump, 48); new = {}; n = 0; msg = ""
+     for o in S.objs:
+-        if o[4] == 48:
++        if o[4] == 129:         # PlayerSettings: no Android frame pacing library, meshes deformed by the processor
++            B = typetree.load(dump, 129); b = S.get(o); v, p = typetree.read(B, b)
++            off = [k for k in ("androidUseSwappy", "gpuSkinning") if v.get(k)]
++            if off and typetree.write(B, v, bytearray()) == b:
++                v.update({k: type(v[k])(0) for k in off}); new[o[1]] = bytes(typetree.write(B, v, bytearray())); msg += " off: " + ", ".join(off)
++        elif o[4] == 48:
+             b = S.get(o); v, p = typetree.read(T, b)
+             assert p == len(b) and typetree.write(T, v, bytearray()) == b, "Shader round trip"
+-            if GLCORE in v["platforms"]:
++            if GLCORE in v["platforms"] and GLES3 not in v["platforms"]:
+                 n += shader(v); new[o[1]] = bytes(typetree.write(T, v, bytearray()))
+         elif o[4] == 141:
+             B = typetree.load(dump, 141); b = S.get(o); v, p = typetree.read(B, b)
+             assert typetree.write(B, v, bytearray()) == b, "BuildSettings round trip"
+-            msg = f" graphics APIs {v['m_GraphicsAPIs']} -> [11]"; v["m_GraphicsAPIs"] = [11]; new[o[1]] = bytes(typetree.write(B, v, bytearray()))
++            msg += f" graphics APIs {v['m_GraphicsAPIs']} -> [11]"; v["m_GraphicsAPIs"] = [11]; new[o[1]] = bytes(typetree.write(B, v, bytearray()))
+     if not new:
+         return data, ""
+     out = S.replace(new); R = SerFile(out)          # reread: untouched objects must be identical
+diff --git a/il2cpp.sh b/il2cpp.sh
+index 7c350e6..1bbbebd 100755
+--- a/il2cpp.sh
++++ b/il2cpp.sh
+@@ -1,6 +1,8 @@
+ #!/bin/sh
+ # il2cpp.sh UNITY_EDITOR_DIR GAME_DATA_DIR WORKDIR   (Git Bash) the game's managed DLLs -> WORKDIR/lib/libil2cpp.so (Android arm64),
+ # WORKDIR/il2data (its metadata) and WORKDIR/imports.txt (what nx-unity has to provide).
++# Unity 2021: run with GENERICS= (empty) to use that version's own generic sharing.
++# EXTRA_TYPES=FILE: generic types only created at run time, one assembly-qualified name per line ("missing AOT support" errors name them).
+ # The generated C++ and the results derive from the game and from Unity: private use only.
+ set -e
+ E=$1; G=$2/Managed; W=$3; J=${JOBS:-8}
+@@ -12,9 +14,10 @@ cp "$G"/*.dll "$W/managed/"
+ for f in "$AOT"/*.dll "$AOT"/Facades/*.dll; do if [ -e "$W/managed/$(basename "$f")" ]; then cp "$f" "$W/managed/"; fi; done   # class library made for IL2CPP
+ cp "$V"/Managed/*.dll "$W/managed/"                                                                                          # the engine's Android modules
+ P="--platform=Android --architecture=ARM64 --dotnetprofile=unityaot-linux --jobs=$J"
++cat "$E/Data/il2cpp/il2cpp_default_extra_types.txt" ${EXTRA_TYPES:+"$EXTRA_TYPES"} > "$W/extra-types.txt"
+ echo "converting to C++"
+ "$X" --convert-to-cpp $P --directory="$W/managed" --generatedcppdir="$W/cpp" --data-folder="$W/il2data" --symbols-folder="$W/sym" \
+-  --emit-null-checks --enable-array-bounds-check --generics-option=EnableFullSharing --extra-types-file="$E/Data/il2cpp/il2cpp_default_extra_types.txt" > "$W/convert.log" 2>&1
++  --emit-null-checks --enable-array-bounds-check ${GENERICS---generics-option=EnableFullSharing} --extra-types-file="$W/extra-types.txt" > "$W/convert.log" 2>&1
+ echo "compiling (several minutes)"
+ "$X" --compile-cpp $P --configuration=Release --generatedcppdir="$W/cpp" --outputpath="$W/lib/libil2cpp.so" --cachedirectory="$W/cache" \
+   --tool-chain-path="$A/NDK" --baselib-directory="$V/Release/StaticLibs/arm64-v8a" --incremental-g-c-time-slice=3 > "$W/compile.log" 2>&1
+diff --git a/make_apk.py b/make_apk.py
+index 01759a9..d1dca7a 100644
+--- a/make_apk.py
++++ b/make_apk.py
+@@ -15,7 +15,7 @@ def target_offset(b):
+ 
+ def retarget(b):
+     b = bytearray(b); o = target_offset(b)
+-    assert struct.unpack_from("<i", b, o)[0] in (24, ANDROID)
++    assert struct.unpack_from("<i", b, o)[0] in (5, 19, 24, ANDROID)  # Windows 32 and 64 bits, Linux
+     struct.pack_into("<i", b, o, ANDROID)
+     return bytes(b)
+ 
+diff --git a/make_data.py b/make_data.py
+new file mode 100644
+index 0000000..f5b8aaf
+--- /dev/null
++++ b/make_data.py
+@@ -0,0 +1,41 @@
++"""Pack a game's converted data as the base.apk that nx-unity reads (no Android tools needed; not installable on a phone).
++usage: make_data.py UNITY_EDITOR_DIR GAME_DATA_DIR WORKDIR OUT.apk
++WORKDIR/data: the loose serialized files (globalgamemanagers, level*, *.assets), WORKDIR/data_es: convert_shaders.py output.
++The result holds game files: private use only."""
++import sys, os, zipfile, hashlib
++from make_apk import retarget, rebundle, zero_crc
++
++
++def main(ed, game, work, out):
++    A = os.path.join(ed, "Data/PlaybackEngines/AndroidPlayer"); D = "assets/bin/Data/"; dump = work + "/shaders/structs.dump"
++    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=False) as z:
++        for n in sorted(os.listdir(work + "/data")):
++            if n in ("_blocks.bin", "unity default resources"):
++                continue
++            es = work + "/data_es/" + n; b = open(es if os.path.exists(es) else work + "/data/" + n, "rb").read()
++            z.writestr(D + ("Resources/" if n == "unity_builtin_extra" else "") + n, b if n.endswith(".resS") else retarget(b))
++        for n in sorted(os.listdir(game)):
++            if n.endswith((".resource", ".resS")) and not os.path.exists(work + "/data/" + n) or n in ("RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
++                z.write(os.path.join(game, n), D + n)
++        z.write(A + "/Data/unity default resources", D + "unity default resources")
++        g = hashlib.md5(open(work + "/il2data/Metadata/global-metadata.dat", "rb").read()).hexdigest()
++        z.writestr(D + "unity_app_guid", f"{g[:8]}-{g[8:12]}-{g[12:16]}-{g[16:20]}-{g[20:]}")      # the engine copies the metadata out once per id
++        z.writestr(D + "boot.config", "gfx-enable-gfx-jobs=0\ngfx-enable-native-gfx-jobs=0\nwait-for-native-debugger=0\nhdr-display-enabled=0\n")
++        for r, _, fs in os.walk(work + "/il2data"):
++            for f in fs:
++                p = os.path.join(r, f); z.write(p, D + "Managed/" + os.path.relpath(p, work + "/il2data").replace("\\", "/"))
++        sa = os.path.join(game, "StreamingAssets")
++        for r, _, fs in os.walk(sa):
++            for f in fs:
++                p = os.path.join(r, f); k = "assets/" + os.path.relpath(p, sa).replace("\\", "/")
++                if f.endswith(".bundle"):
++                    z.writestr(k, rebundle(p, work, dump))
++                elif f == "catalog.json":
++                    z.writestr(k, zero_crc(open(p, encoding="utf-8").read()))
++                else:
++                    z.write(p, k)
++    print(out, os.path.getsize(out) >> 20, "MB")
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:5])
+diff --git a/shaderinfo.py b/shaderinfo.py
+index df6873f..99863c6 100644
+--- a/shaderinfo.py
++++ b/shaderinfo.py
+@@ -2,6 +2,7 @@
+ import sys, os, collections
+ import typetree
+ from serfile import SerFile
++from convert_shaders import subprograms
+ 
+ if __name__ == "__main__":
+     T = typetree.load(sys.argv[1], 48); tot = bad = 0; plats = collections.Counter(); progs = collections.Counter(); size = 0
+@@ -18,12 +19,11 @@ if __name__ == "__main__":
+             for s in v["m_ParsedForm"]["m_SubShaders"]:
+                 for q in s["m_Passes"]:
+                     for a in ("progVertex", "progFragment", "progGeometry", "progHull", "progDomain"):
+-                        for i, l in enumerate(q[a]["m_PlayerSubPrograms"]):
+-                            for r in l:
+-                                progs[a, i, r["m_GpuProgramType"]] += 1
++                        for r in subprograms(q[a]):
++                            progs[a, r["m_GpuProgramType"]] += 1
+         if k:
+             print(f, "shaders", k)
+     print("total", tot, "round-trip bad", bad, "platforms", dict(plats), "blob MB", size >> 20)
+     for k, n in sorted(progs.items()):
+         print(k, n)
+-    print({k: (x if not isinstance(x, (bytes, list, dict)) else type(x).__name__ + str(len(x))) for k, x in v.items()}); print({k: v[k] for k in ("offsets", "compressedLengths", "decompressedLengths", "stageCounts")})
++    print({k: (x if not isinstance(x, (bytes, list, dict)) else type(x).__name__ + str(len(x))) for k, x in v.items()}); print({k: v[k] for k in ("offsets", "compressedLengths", "decompressedLengths", "stageCounts") if k in v})
